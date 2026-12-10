@@ -6,9 +6,11 @@ import {
 	colorizeCodemodeError,
 	createCodemodeToolRendererResolver,
 	extractCallsFromCode,
+	extractDiscoveryCallsFromCode,
 	formatCodemodeCalls,
 	formatCodemodeHeader,
 	formatCodemodeOutputPreview,
+	formatSingleNestedCallBody,
 	middleTruncatePath,
 	parseCallArgsLenient,
 	parseCodemodeHeaderOptions,
@@ -232,7 +234,7 @@ test("createCodemodeToolRendererResolver hides JS source and tuiText output whil
 		assert.match(resText, /<b><toolTitle>read<\/toolTitle><\/b> .*\/repo\/src\/index\.ts.*<warning>:15-39<\/warning>/);
 		assert.match(resText, /Took 0\.1s/);
 		assert.doesNotMatch(resText, /tuiText/);
-		assert.doesNotMatch(resText, /Full output:/);
+		assert.match(resText, /Full output:.*\/tmp\/pi-codemode\.txt/);
 	}
 
 	// 3. Script crash (isError: true) STILL surfaces Script error diagnostics cleanly
@@ -728,4 +730,268 @@ test("codemode trims leading blank lines on python heredoc commands and renders 
 	assert.equal(unwrapCodemodeOutputText("==> text 1/2 <==\nPart A\n==> text 2/2 <==\nPart B"), "Part A\nPart B");
 	assert.equal(formatCodemodeOutputPreview("null", false, ansiTheme), "");
 	assert.equal(formatCodemodeOutputPreview("{}", false, ansiTheme), "");
+});
+
+test("Pi 1.9.0 codemode: matches case/punctuation-relaxed tools.* calls and surfaces api(...) lookups in header", () => {
+	const plainTheme: ThemeLike = {
+		name: "plain",
+		fg: (_c, t) => t,
+		bold: (t) => t,
+		italic: (t) => t,
+		underline: (t) => t,
+		strikethrough: (t) => t,
+		getFgAnsi: () => "",
+		getBgAnsi: () => "",
+	};
+
+	// 1. Case & punctuation relaxed names in `args.code` (`tools.Bash`, `tools.MCP__Docs__search`)
+	//    must still merge with Pi's canonical runtime call names (`bash`, `mcp__docs__search`)
+	//    to recover `toolSummary` and full untruncated args.
+	const relaxedCode = [
+		`await tools.Bash({ command: "npm test -- --grep 'very long command recovered from source'", toolSummary: "Run full verification suite" });`,
+		`await tools.MCP__Docs__search({ query: "codemode api lookup", toolSummary: "Search docs" });`,
+	].join("\n");
+	const extracted = extractCallsFromCode(relaxedCode);
+	const rendered = formatCodemodeCalls(
+		[
+			{
+				name: "bash",
+				args: `{"command":"npm test -- --grep 'very long...`,
+				status: "ok",
+				durationMs: 42,
+			},
+			{
+				name: "mcp__docs__search",
+				args: `{"query":"codemode api lookup"}`,
+				status: "ok",
+				durationMs: 12,
+			},
+		],
+		true,
+		plainTheme,
+		undefined,
+		{ extractedCalls: extracted },
+	);
+	assert.match(rendered, /Run full verification suite/);
+	assert.match(rendered, /very long command recovered from source/);
+	assert.match(rendered, /Search docs/);
+	assert.match(rendered, /docs\/search/);
+
+	// Direct formatting of non-canonical tool names also works cleanly.
+	assert.match(
+		formatSingleNestedCallBody("Bash", { command: "echo hi" }, "", false, plainTheme),
+		/^\$ echo hi$/,
+	);
+	assert.match(
+		formatSingleNestedCallBody("MCP__Docs__search", { query: "api" }, "", false, plainTheme),
+		/Docs\/search/,
+	);
+
+	// 2. `api(...)` discovery calls in Pi 1.9.0 scripts are extracted and shown in the codemode header,
+	//    while member calls like `client.api(...)` are ignored.
+	const apiCode = `// lookup\nconst ignored = client.api("nope");\nreturn await api("github", { query: "latest release" });`;
+	assert.deepEqual(extractDiscoveryCallsFromCode(apiCode), [`api("github", "latest release")`]);
+	assert.equal(
+		formatCodemodeHeader(apiCode, plainTheme, 0),
+		`⚡ codemode · api("github", "latest release")`,
+	);
+
+	const nsQueryCode = `return await api({ namespace: "mcp__linear", query: "open bugs" });`;
+	assert.deepEqual(extractDiscoveryCallsFromCode(nsQueryCode), [`api(mcp__linear: "open bugs")`]);
+	assert.equal(
+		formatCodemodeHeader(nsQueryCode, plainTheme, 1),
+		`⚡ codemode · 1 call · api(mcp__linear: "open bugs")`,
+	);
+});
+
+test("codemode 5 enhancements: Full output link, TS api() + console highlight, header progress/errors, expanded JS source, and image/models formatting", () => {
+	const theme = taggedTheme();
+	const hl = (code: string, lang?: string) =>
+		code.split("\n").map((line) => `<hl:${lang}>${line}</hl:${lang}>`);
+
+	// 1. Header live progress (running) & error summary badge
+	const batchCode = "await Promise.allSettled([tools.bash({ command: 'a' }), tools.bash({ command: 'b' })]);";
+	assert.match(
+		formatCodemodeHeader(batchCode, theme, 6, { done: 3, running: 3, errors: 0, isPartial: true }),
+		/3\/6.*done/,
+	);
+	assert.match(
+		formatCodemodeHeader(batchCode, theme, 6, { done: 6, running: 0, errors: 2, isPartial: false }),
+		/6.*calls.*<error>2 err<\/error>/,
+	);
+
+	// 2. TypeScript syntax highlighting for api(...) output & clean --- console --- split
+	const apiOut = [
+		"declare function get_me(): Promise<{ login: string }>;",
+		"<console_output>",
+		"loaded 1 tool",
+		"</console_output>",
+	].join("\n");
+	const formattedApi = formatCodemodeOutputPreview(apiOut, true, theme, hl, {
+		preferTypeScript: true,
+	});
+	assert.match(formattedApi, /--- output ---/);
+	assert.match(formattedApi, /<hl:typescript>declare function get_me\(\): Promise<\{ login: string \}>;<\/hl:typescript>/);
+	assert.match(formattedApi, /--- console ---/);
+	assert.match(formattedApi, /loaded 1 tool/);
+	assert.doesNotMatch(formattedApi, /<console_output>/);
+
+	// JSON output followed by <console_output> unwraps JSON cleanly AND renders --- console ---
+	const jsonPlusConsole = '{"output":"all green"}\n<console_output>\nstep 1 ok\n</console_output>';
+	const formattedJsonConsole = formatCodemodeOutputPreview(jsonPlusConsole, true, theme, hl);
+	assert.match(formattedJsonConsole, /all green/);
+	assert.match(formattedJsonConsole, /--- console ---/);
+	assert.match(formattedJsonConsole, /step 1 ok/);
+	assert.doesNotMatch(formattedJsonConsole, /<console_output>/);
+
+	// 3. models.classify & models.generateImages nested call formatting
+	const classifyLine = formatSingleNestedCallBody("models.classify", {}, "typesafe/jev-latest", false, theme);
+	assert.match(classifyLine, /classify.*<accent>typesafe\/jev-latest<\/accent>/);
+	const genImgLine = formatSingleNestedCallBody("models.generateImages", {}, "google/imagen-4", false, theme);
+	assert.match(genImgLine, /generateImages.*<accent>google\/imagen-4<\/accent>/);
+
+	// 4. Resolver: expanded renderCall shows highlighted JS source (hidden when collapsed),
+	//    and renderResult surfaces clickable Full output path + image count badge + header progress sync.
+	const resolver = createCodemodeToolRendererResolver(() => hl);
+	const renderer = resolver("codemode", () => ({
+		renderCall(args) {
+			const c = new Container();
+			c.addChild(new Text("codemode", 0, 0));
+			c.addChild(new Text((args as { code: string }).code, 0, 0));
+			return c;
+		},
+		renderResult() {
+			const c = new Container();
+			c.addChild(new Text("placeholder", 0, 0));
+			return c;
+		},
+	}))!;
+
+	const sharedState: Record<PropertyKey, unknown> = {};
+	const jsCode = 'const res = await tools.bash({ command: "echo ok" });\nreturn res;';
+
+	// Collapsed call hides JS source
+	const collapsedCall = renderer.renderCall!({ code: jsCode }, theme, {
+		expanded: false,
+		state: sharedState,
+	}) as Container;
+	const collapsedCallText = collapsedCall.render(240).join("\n");
+	assert.doesNotMatch(collapsedCallText, /const res = await/);
+
+	// Expanded call (Ctrl+O) shows highlighted JS source under --- script ---
+	const expandedCall = renderer.renderCall!({ code: jsCode }, theme, {
+		expanded: true,
+		state: sharedState,
+	}) as Container;
+	const expandedCallText = expandedCall.render(240).join("\n");
+	assert.match(expandedCallText, /--- script ---/);
+	assert.match(expandedCallText, /<hl:javascript>const res = await/);
+
+	// Result with image block, fullOutputPath, and 1 error call updates header state & renders badges
+	const resComp = renderer.renderResult!(
+		{
+			content: [
+				{ type: "text", text: "Script completed\nWall time 0.4 seconds\nOutput:\n" },
+				{ type: "text", text: "done" },
+				{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+			],
+			details: {
+				calls: [
+					{ name: "bash", args: '{"command":"echo ok"}', status: "error", durationMs: 10, error: "exit 1" },
+				],
+				fullOutputPath: "/tmp/pi-full-out.txt",
+			},
+		},
+		{ expanded: false, isPartial: false },
+		theme,
+		{ isError: false, state: sharedState, args: { code: jsCode } },
+	) as Container;
+	const resText = resComp.render(240).join("\n");
+	assert.match(resText, /1 image/);
+	assert.match(resText, /Full output:.*\/tmp\/pi-full-out\.txt/);
+
+	// Subsequent renderCall picks up error count from sharedState!
+	const postErrCall = renderer.renderCall!({ code: jsCode }, theme, {
+		expanded: false,
+		state: sharedState,
+	}) as Container;
+	assert.match(postErrCall.render(240).join("\n"), /<error>1 err<\/error>/);
+});
+
+test("codemode expand hint and section labels visually separate from muted toolOutput", () => {
+	const theme = taggedTheme();
+	const hl = (code: string, lang?: string) =>
+		code.split("\n").map((line) => `<hl:${lang}>${line}</hl:${lang}>`);
+
+	// Output with > 4 collapsed lines: section headers use dim (not muted),
+	// and expand hint uses dim italic framing with an accent ctrl+o keycap.
+	const multiLine = [
+		"line 1",
+		"line 2",
+		"line 3",
+		"line 4",
+		"line 5",
+		"line 6",
+		"<console_output>",
+		"log 1",
+		"</console_output>",
+	].join("\n");
+	const collapsed = formatCodemodeOutputPreview(multiLine, false, theme, hl);
+	assert.match(collapsed, /<dim>--- output ---<\/dim>/);
+	assert.match(collapsed, /<dim>--- console ---<\/dim>/);
+	assert.match(
+		collapsed,
+		/<i><dim>… \(\+2 lines, <\/dim><\/i><accent>ctrl\+o<\/accent><i><dim> to expand\)<\/dim><\/i>/,
+	);
+
+	// Expanded call uses <dim>--- script ---</dim>; earlier calls & Full output label also separate from muted.
+	const resolver = createCodemodeToolRendererResolver(() => hl);
+	const renderer = resolver("codemode", () => ({
+		renderCall(args) {
+			const c = new Container();
+			c.addChild(new Text("codemode", 0, 0));
+			c.addChild(new Text((args as { code: string }).code, 0, 0));
+			return c;
+		},
+		renderResult() {
+			const c = new Container();
+			c.addChild(new Text("... (3 earlier calls, alt+o to expand)\n✓ bash ok", 0, 0));
+			return c;
+		},
+	}))!;
+
+	const jsCode = 'await tools.bash({ command: "echo hi" });';
+	const expandedCall = renderer.renderCall!({ code: jsCode }, theme, {
+		expanded: true,
+		state: {},
+	}) as Container;
+	assert.match(expandedCall.render(240).join("\n"), /<dim>--- script ---<\/dim>/);
+
+	const calls = Array.from({ length: 11 }, (_, idx) => ({
+		name: "bash",
+		args: `{"command":"echo ${idx}"}`,
+		status: "ok" as const,
+		durationMs: 5,
+	}));
+	const resComp = renderer.renderResult!(
+		{
+			content: [
+				{ type: "text", text: "Script completed\nWall time 0.2 seconds\nOutput:\n" },
+				{ type: "text", text: "ok" },
+			],
+			details: {
+				calls,
+				fullOutputPath: "/tmp/pi-out.txt",
+			},
+		},
+		{ expanded: false, isPartial: false },
+		theme,
+		{ isError: false, state: {}, args: { code: jsCode } },
+	) as Container;
+	const resText = resComp.render(240).join("\n");
+	assert.match(
+		resText,
+		/<i><dim>… \(3 earlier calls, <\/dim><\/i><accent>alt\+o<\/accent><i><dim> to expand\)<\/dim><\/i>/,
+	);
+	assert.match(resText, /<dim>Full output: <\/dim>/);
 });

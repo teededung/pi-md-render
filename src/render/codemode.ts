@@ -51,6 +51,16 @@ interface CodemodeRenderState {
 	code?: string;
 	extractedCalls?: ExtractedCodeCall[];
 	runtimeCallCount?: number;
+	runtimeDoneCount?: number;
+	runtimeErrorCount?: number;
+	runtimeRunningCount?: number;
+}
+
+export interface CodemodeHeaderProgress {
+	done?: number;
+	running?: number;
+	errors?: number;
+	isPartial?: boolean;
 }
 
 const CODEMODE_STATE = Symbol("piBetterRenderCodemode");
@@ -303,6 +313,7 @@ export function formatCodemodeHeader(
 	code: string | null,
 	theme: ThemeLike,
 	callCount?: number,
+	progress?: CodemodeHeaderProgress,
 ): string {
 	const badge = theme.bold(fg(theme, "accent", "toolTitle", "⚡"));
 	const title = theme.bold(fg(theme, "toolTitle", "text", "codemode"));
@@ -312,10 +323,31 @@ export function formatCodemodeHeader(
 	const dot = fg(theme, "muted", "dim", " · ");
 	const parts = [`${badge} ${title}`];
 	if (typeof callCount === "number" && callCount > 0) {
-		parts.push(
-			fg(theme, "syntaxNumber", "muted", String(callCount)) +
-				fg(theme, "muted", "dim", ` call${callCount === 1 ? "" : "s"}`),
-		);
+		if (
+			progress?.isPartial &&
+			typeof progress.done === "number" &&
+			progress.done < callCount
+		) {
+			parts.push(
+				fg(theme, "warning", "syntaxNumber", `${progress.done}/${callCount}`) +
+					fg(theme, "muted", "dim", " done"),
+			);
+		} else {
+			parts.push(
+				fg(theme, "syntaxNumber", "muted", String(callCount)) +
+					fg(theme, "muted", "dim", ` call${callCount === 1 ? "" : "s"}`),
+			);
+		}
+	}
+	if (typeof progress?.errors === "number" && progress.errors > 0) {
+		parts.push(fg(theme, "error", "toolDiffRemoved", `${progress.errors} err`));
+	}
+	if (code) {
+		const lookups = extractDiscoveryCallsFromCode(code);
+		if (lookups.length > 0) {
+			const preview = lookups.length === 1 ? lookups[0]! : `${lookups[0]!} (+${lookups.length - 1})`;
+			parts.push(fg(theme, "accent", "muted", preview));
+		}
 	}
 	for (const opt of parseCodemodeHeaderOptions(code)) {
 		parts.push(fg(theme, "muted", "dim", opt));
@@ -701,6 +733,102 @@ export function extractCallsFromCode(code: string): ExtractedCodeCall[] {
 	return calls;
 }
 
+function formatApiDiscoveryArg(arg: string | Record<string, unknown>): string | undefined {
+	if (typeof arg === "string") {
+		const trimmed = arg.replace(/\s+/g, " ").trim();
+		if (!trimmed) return undefined;
+		return `"${trimmed.length > 28 ? `${trimmed.slice(0, 25)}…` : trimmed}"`;
+	}
+	const ns = typeof arg.namespace === "string" ? arg.namespace.trim() : "";
+	const q = typeof arg.query === "string" ? arg.query.replace(/\s+/g, " ").trim() : "";
+	if (ns && q) {
+		const qClip = q.length > 24 ? `${q.slice(0, 21)}…` : q;
+		return `${ns}: "${qClip}"`;
+	}
+	if (q) {
+		return `"${q.length > 28 ? `${q.slice(0, 25)}…` : q}"`;
+	}
+	if (ns) {
+		return `"${ns.length > 28 ? `${ns.slice(0, 25)}…` : ns}"`;
+	}
+	return undefined;
+}
+
+/**
+ * Extract Pi 1.9.0 `api(...)` discovery calls from a codemode script so
+ * lookup-only scripts still show a readable summary in the codemode header
+ * when raw JS source is hidden. Ignores member calls like `client.api(...)`.
+ */
+export function extractDiscoveryCallsFromCode(code: string): string[] {
+	if (!code || !code.includes("api")) return [];
+	const out: string[] = [];
+	let i = 0;
+	while (i < code.length) {
+		i = skipWsAndComments(code, i);
+		if (i >= code.length) break;
+		if (code.startsWith("String.raw`", i)) {
+			const q = readJsQuoted(code, i + "String.raw".length, true);
+			i = q ? q.end : i + 11;
+			continue;
+		}
+		const c = code[i]!;
+		if (c === "'" || c === '"' || c === "`") {
+			const q = readJsQuoted(code, i, false);
+			i = q ? q.end : i + 1;
+			continue;
+		}
+		if (
+			code.startsWith("api", i) &&
+			(i === 0 || !/[A-Za-z0-9_$.]/.test(code[i - 1]!)) &&
+			(i + 3 >= code.length || !/[A-Za-z0-9_$]/.test(code[i + 3]!))
+		) {
+			const openParen = skipWsAndComments(code, i + 3);
+			if (code[openParen] === "(") {
+				const formattedArgs: string[] = [];
+				let pos = openParen + 1;
+				while (pos < code.length) {
+					pos = skipWsAndComments(code, pos);
+					if (pos >= code.length || code[pos] === ")") {
+						if (code[pos] === ")") pos++;
+						break;
+					}
+					if (code[pos] === ",") {
+						pos++;
+						continue;
+					}
+					const ch = code[pos]!;
+					if (ch === "'" || ch === '"' || ch === "`") {
+						const q = readJsQuoted(code, pos, false);
+						if (q) {
+							const item = formatApiDiscoveryArg(q.value);
+							if (item) formattedArgs.push(item);
+							pos = q.end;
+							continue;
+						}
+					} else if (ch === "{") {
+						const parsed = parseObjectLiteralArgs(code, pos);
+						const item = formatApiDiscoveryArg(parsed.args);
+						if (item) formattedArgs.push(item);
+						pos = parsed.end;
+						continue;
+					}
+					const next = skipBalancedValue(code, pos);
+					if (next <= pos) break;
+					pos = next;
+				}
+				if (formattedArgs.length > 0) {
+					const summary = `api(${formattedArgs.slice(0, 3).join(", ")}${formattedArgs.length > 3 ? ", …" : ""})`;
+					if (!out.includes(summary)) out.push(summary);
+				}
+				i = pos;
+				continue;
+			}
+		}
+		i++;
+	}
+	return out;
+}
+
 /** Parse `details.calls[].args` JSON, tolerating Pi's 200-char truncation (`...` / `…`). */
 export function parseCallArgsLenient(rawArgs: string): {
 	parsed: Record<string, unknown>;
@@ -814,6 +942,11 @@ function finalizeTruncatedFallback(
 	return out;
 }
 
+function normalizeCodemodeToolKey(name: string): string {
+	const stripped = name.startsWith("tools.") ? name.slice("tools.".length) : name;
+	return stripped.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 function resolveMergedCallArgs(
 	call: CodemodeCallRecord,
 	extracted: readonly ExtractedCodeCall[],
@@ -827,6 +960,20 @@ function resolveMergedCallArgs(
 		const item = extracted[idx]!;
 		if (item.tool === call.name || item.tool === callId) {
 			candidates.push(idx);
+		}
+	}
+	// Pi 1.9.0 lets codemode scripts invoke tools with different case or punctuation
+	// (e.g. `tools.Bash` or `tools.MCP__Docs__search`); fall back to relaxed key matching.
+	if (candidates.length === 0) {
+		const relaxedCallKey = normalizeCodemodeToolKey(call.name);
+		if (relaxedCallKey) {
+			for (let idx = 0; idx < extracted.length; idx++) {
+				if (usedIndices.has(idx)) continue;
+				const item = extracted[idx]!;
+				if (normalizeCodemodeToolKey(item.tool) === relaxedCallKey) {
+					candidates.push(idx);
+				}
+			}
 		}
 	}
 
@@ -914,10 +1061,10 @@ function formatReadRange(offset: number | undefined, limit: number | undefined):
 }
 
 function formatToolDisplayName(rawName: string): string {
-	const mcpMatch = /^mcp__(.+?)__(.+)$/.exec(rawName);
+	const clean = rawName.startsWith("tools.") ? rawName.slice("tools.".length) : rawName;
+	const mcpMatch = /^mcp__(.+?)__(.+)$/i.exec(clean);
 	if (mcpMatch) return `${mcpMatch[1]}/${mcpMatch[2]}`;
-	if (rawName.startsWith("tools.")) return rawName.slice("tools.".length);
-	return rawName;
+	return clean;
 }
 
 function formatGenericCallBody(
@@ -971,12 +1118,13 @@ export function formatSingleNestedCallBody(
 	lineBudget?: number,
 ): string {
 	const cleanName = rawName.startsWith("tools.") ? rawName.slice("tools.".length) : rawName;
+	const lowerName = cleanName.toLowerCase();
 
-	if (cleanName === "bash" || cleanName === "powershell") {
+	if (lowerName === "bash" || lowerName === "powershell") {
 		const rawCmd = pickStr(args, ["command", "cmd"]);
 		if (rawCmd) {
-			const prompt = cleanName === "powershell" ? "PS>" : "$";
-			const lang = cleanName === "powershell" ? "powershell" : "bash";
+			const prompt = lowerName === "powershell" ? "PS>" : "$";
+			const lang = lowerName === "powershell" ? "powershell" : "bash";
 			const shortenedCmd = shortenShellCommandPaths(rawCmd, cwd);
 			const lines = shortenedCmd.replace(/\r\n?/g, "\n").split("\n");
 			while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
@@ -1009,13 +1157,13 @@ export function formatSingleNestedCallBody(
 					.map((l, idx) => (idx === 0 ? l : `  ${l}`))
 					.join("\n");
 				return hiddenLines > 0
-					? `${indented}\n  ${fg(theme, "muted", "dim", `… (+${hiddenLines} lines)`)}`
+					? `${indented}\n  ${formatCodemodeExpandHint(`+${hiddenLines} lines`, theme)}`
 					: indented;
 			}
 		}
 	}
 
-	if (cleanName === "ls") {
+	if (lowerName === "ls") {
 		const p = pickStr(args, ["path", "directory"]);
 		if (p) {
 			const pathBudget =
@@ -1024,7 +1172,7 @@ export function formatSingleNestedCallBody(
 		}
 	}
 
-	if (cleanName === "read") {
+	if (lowerName === "read") {
 		const p = pickStr(args, ["path", "file_path"]);
 		if (p) {
 			const range = formatReadRange(pickNum(args, ["offset"]), pickNum(args, ["limit"]));
@@ -1037,26 +1185,26 @@ export function formatSingleNestedCallBody(
 		}
 	}
 
-	if (cleanName === "write" || cleanName === "edit") {
+	if (lowerName === "write" || lowerName === "edit") {
 		const p = pickStr(args, ["path", "file_path"]);
 		if (p) {
 			const editsCount = Array.isArray(args.edits) ? args.edits.length : 0;
-			const plainSuffix = cleanName === "edit" && editsCount > 1 ? ` (${editsCount} edits)` : "";
+			const plainSuffix = lowerName === "edit" && editsCount > 1 ? ` (${editsCount} edits)` : "";
 			const suffix = plainSuffix ? fg(theme, "muted", "dim", plainSuffix) : "";
 			const pathBudget =
 				lineBudget !== undefined
-					? Math.max(12, lineBudget - visibleWidth(`${cleanName} `) - visibleWidth(plainSuffix))
+					? Math.max(12, lineBudget - visibleWidth(`${lowerName} `) - visibleWidth(plainSuffix))
 					: undefined;
-			return `${theme.bold(fg(theme, "toolTitle", "text", cleanName))} ${formatStyledPath(p, theme, cwd, pathBudget)}${suffix}`;
+			return `${theme.bold(fg(theme, "toolTitle", "text", lowerName))} ${formatStyledPath(p, theme, cwd, pathBudget)}${suffix}`;
 		}
 	}
 
 	const displayName = formatToolDisplayName(cleanName);
 
 	if (
-		cleanName === "grep" ||
-		cleanName === "find" ||
-		/^mcp__[^_]+__(?:grep|find_files|multi_grep)$/.test(cleanName)
+		lowerName === "grep" ||
+		lowerName === "find" ||
+		/^mcp__[^_]+__(?:grep|find_files|multi_grep)$/i.test(cleanName)
 	) {
 		const label = theme.bold(fg(theme, "toolTitle", "text", displayName));
 		const patterns = Array.isArray(args.patterns) ? args.patterns.map(String) : undefined;
@@ -1082,11 +1230,11 @@ export function formatSingleNestedCallBody(
 	}
 
 	if (
-		cleanName === "web_search" ||
-		cleanName === "x_search" ||
-		cleanName === "source_check" ||
-		cleanName === "fetch_content" ||
-		cleanName === "get_search_content"
+		lowerName === "web_search" ||
+		lowerName === "x_search" ||
+		lowerName === "source_check" ||
+		lowerName === "fetch_content" ||
+		lowerName === "get_search_content"
 	) {
 		const label = theme.bold(fg(theme, "toolTitle", "text", displayName));
 		const queries = Array.isArray(args.queries) ? args.queries.map(String) : undefined;
@@ -1099,6 +1247,24 @@ export function formatSingleNestedCallBody(
 			const shown = !expanded && primary.length > 80 ? `${primary.slice(0, 77)}…` : primary;
 			return `${label} ${fg(theme, "accent", "text", `"${shown}"`)}`;
 		}
+	}
+
+	if (
+		lowerName === "models.classify" ||
+		lowerName === "classify" ||
+		lowerName === "models.generateimages" ||
+		lowerName === "generateimages"
+	) {
+		const isImage = lowerName.includes("image");
+		const icon = isImage ? "🖼" : "✨";
+		const labelText = isImage ? "generateImages" : "classify";
+		const targetModel =
+			pickStr(args, ["model", "id"]) ??
+			(rawArgsFallback.trim() && !rawArgsFallback.trim().startsWith("{")
+				? rawArgsFallback.trim()
+				: "");
+		const title = `${fg(theme, "accent", "toolTitle", icon)} ${theme.bold(fg(theme, "toolTitle", "text", labelText))}`;
+		return targetModel ? `${title} ${fg(theme, "accent", "muted", targetModel)}` : title;
 	}
 
 	return formatGenericCallBody(displayName, args, rawArgsFallback, expanded, theme, cwd);
@@ -1184,7 +1350,7 @@ export function formatCodemodeCalls(
 				itemLines.push(fg(theme, "error", "toolDiffRemoved", `${prefix}${errSlice[idx]}`));
 			}
 			if (!expanded && rawErrLines.length > 2) {
-				itemLines.push(fg(theme, "muted", "dim", `    … (+${rawErrLines.length - 2} lines)`));
+				itemLines.push(`    ${formatCodemodeExpandHint(`+${rawErrLines.length - 2} lines`, theme)}`);
 			}
 		}
 
@@ -1304,6 +1470,23 @@ function extractReadableResultChunks(val: unknown): string[] {
 	return [];
 }
 
+const CONSOLE_OUTPUT_BLOCK_RE = /\n?<console_output>\n?([\s\S]*?)\n?<\/console_output>\s*/g;
+const TS_SIGNATURE_LINE_RE =
+	/^(?:declare\s+(?:function|const|namespace|interface|type)\b|interface\s+\w|type\s+\w+\s*=|tools\.\w+\()/m;
+
+function splitConsoleOutput(rawOutput: string): { mainText: string; consoleText: string } {
+	const consoleChunks: string[] = [];
+	const mainText = rawOutput.replace(CONSOLE_OUTPUT_BLOCK_RE, (_match, inner: string) => {
+		const trimmed = inner.replace(/\r\n?/g, "\n").trim();
+		if (trimmed) consoleChunks.push(trimmed);
+		return "\n";
+	});
+	return {
+		mainText,
+		consoleText: consoleChunks.join("\n").trim(),
+	};
+}
+
 /**
  * Unwrap raw `codemode` return payloads (`Promise.allSettled` arrays, `{ output }`
  * objects, `==> text k/N <==` chunks, and `Full output:` footers) into clean
@@ -1333,22 +1516,86 @@ export function unwrapCodemodeOutputText(rawOutput: string, cwd?: string): strin
 	return shortenShellCommandPaths(cleaned, cwd);
 }
 
-/** Format the Option 1 `--- output ---` footer preview inside a `codemode` result card. */
-export function formatCodemodeOutputPreview(
-	rawOutput: string,
+function highlightCodemodeBlock(
+	text: string,
+	lang: string,
+	theme: ThemeLike,
+	highlight?: Highlighter,
+): string | undefined {
+	if (!highlight) return undefined;
+	try {
+		const lines = highlight(text, lang);
+		if (Array.isArray(lines) && lines.length > 0) {
+			return lines.map((line) => sanitizeLineSgrForBox(line)).join("\n");
+		}
+	} catch {
+		// Fall back to default coloring.
+	}
+	return undefined;
+}
+
+/**
+ * Style overflow / `ctrl+o to expand` hints so they stand cleanly apart from
+ * `toolOutput` (which maps to `muted` on Pi's default dark theme).
+ */
+export function formatCodemodeExpandHint(
+	summaryText: string,
+	theme: ThemeLike,
+	expandKey?: string,
+): string {
+	if (!expandKey) {
+		return theme.italic(fg(theme, "dim", "muted", `… (${summaryText})`));
+	}
+	return (
+		theme.italic(fg(theme, "dim", "muted", `… (${summaryText}, `)) +
+		fg(theme, "accent", "mdLink", expandKey) +
+		theme.italic(fg(theme, "dim", "muted", " to expand)"))
+	);
+}
+
+const EARLIER_CALLS_HINT_RE = /^(?:\.\.\.|…)\s*\((\d+\s+earlier calls),\s*(.+?)\s+to expand\)$/i;
+
+function restyleEarlierCallsHint(rawHintLine: string, theme: ThemeLike): string {
+	const plain = rawHintLine.replace(SGR_STRIP_RE, "").trim();
+	const match = EARLIER_CALLS_HINT_RE.exec(plain);
+	if (!match) return rawHintLine;
+	return formatCodemodeExpandHint(match[1]!, theme, match[2]!);
+}
+
+function formatExpandedScriptSection(
+	code: string,
+	theme: ThemeLike,
+	highlight?: Highlighter,
+): string {
+	const cleaned = code.replace(/\r\n?/g, "\n").replace(/\t/g, "  ").trimEnd();
+	if (!cleaned.trim()) return "";
+	const rawLines = cleaned.split("\n");
+	const slice = rawLines.slice(0, EXPANDED_OUTPUT_MAX_LINES);
+	const highlighted = highlightCodemodeBlock(slice.join("\n"), "javascript", theme, highlight);
+	const bodyLines = highlighted
+		? highlighted.split("\n")
+		: slice.map((line) => fg(theme, "toolOutput", "muted", line));
+	const body = bodyLines.map((l) => `  ${l}`).join("\n");
+	const remaining = rawLines.length - slice.length;
+	const moreLine =
+		remaining > 0 ? `\n  ${formatCodemodeExpandHint(`+${remaining} lines`, theme)}` : "";
+	return `  ${fg(theme, "dim", "muted", "--- script ---")}\n${body}${moreLine}`;
+}
+
+function formatIndentedPreviewSection(
+	title: string,
+	text: string,
 	expanded: boolean,
 	theme: ThemeLike,
 	highlight?: Highlighter,
-	options?: { cwd?: string; width?: number },
+	options?: { width?: number; preferTypeScript?: boolean },
 ): string {
-	const unwrapped = unwrapCodemodeOutputText(rawOutput, options?.cwd);
-	if (!unwrapped) return "";
-	const rawLines = unwrapped.split("\n");
+	const rawLines = text.split("\n");
 	while (rawLines.length > 0 && rawLines[0]!.trim() === "") rawLines.shift();
 	while (rawLines.length > 0 && rawLines[rawLines.length - 1]!.trim() === "") rawLines.pop();
 	if (rawLines.length === 0) return "";
 
-	const header = `  ${fg(theme, "muted", "dim", "--- output ---")}`;
+	const header = `  ${fg(theme, "dim", "muted", title)}`;
 	const maxLines = expanded ? EXPANDED_OUTPUT_MAX_LINES : COLLAPSED_OUTPUT_MAX_LINES;
 	const maxCols =
 		!expanded && options?.width !== undefined
@@ -1370,8 +1617,12 @@ export function formatCodemodeOutputPreview(
 		return `${out}…`;
 	});
 
-	const colored = colorizeShellOutput(slice.join("\n"), theme, highlight);
-	const body = (colored || slice.join("\n"))
+	const joined = slice.join("\n");
+	const useTs = Boolean(options?.preferTypeScript) || TS_SIGNATURE_LINE_RE.test(joined);
+	const colored =
+		(useTs ? highlightCodemodeBlock(joined, "typescript", theme, highlight) : undefined) ??
+		colorizeShellOutput(joined, theme, highlight);
+	const body = (colored || joined)
 		.split("\n")
 		.map((l) => `  ${l}`)
 		.join("\n");
@@ -1379,14 +1630,65 @@ export function formatCodemodeOutputPreview(
 	const remaining = rawLines.length - slice.length;
 	const moreLine =
 		remaining > 0
-			? `\n  ${fg(
+			? `\n  ${formatCodemodeExpandHint(
+					`+${remaining} lines`,
 					theme,
-					"muted",
-					"dim",
-					expanded ? `… (+${remaining} lines)` : `… (+${remaining} lines, ctrl+o to expand)`,
+					expanded ? undefined : "ctrl+o",
 				)}`
 			: "";
 	return `${header}\n${body}${moreLine}`;
+}
+
+/** Format the Option 1 `--- output ---` (and optional `--- console ---`) preview inside a `codemode` result card. */
+export function formatCodemodeOutputPreview(
+	rawOutput: string,
+	expanded: boolean,
+	theme: ThemeLike,
+	highlight?: Highlighter,
+	options?: { cwd?: string; width?: number; preferTypeScript?: boolean },
+): string {
+	if (!rawOutput) return "";
+	const { mainText, consoleText } = splitConsoleOutput(rawOutput);
+	const sections: string[] = [];
+
+	const unwrappedMain = unwrapCodemodeOutputText(mainText, options?.cwd);
+	if (unwrappedMain) {
+		const mainSection = formatIndentedPreviewSection(
+			"--- output ---",
+			unwrappedMain,
+			expanded,
+			theme,
+			highlight,
+			{ width: options?.width, preferTypeScript: options?.preferTypeScript },
+		);
+		if (mainSection) sections.push(mainSection);
+	}
+
+	if (consoleText) {
+		const cleanedConsole = shortenShellCommandPaths(consoleText, options?.cwd);
+		const consoleSection = formatIndentedPreviewSection(
+			"--- console ---",
+			cleanedConsole,
+			expanded,
+			theme,
+			highlight,
+			{ width: options?.width, preferTypeScript: false },
+		);
+		if (consoleSection) sections.push(consoleSection);
+	}
+
+	return sections.join("\n\n");
+}
+
+function countCodemodeResultImages(
+	result: { content?: Array<{ type?: string }> } | undefined,
+): number {
+	if (!result || !Array.isArray(result.content)) return 0;
+	let count = 0;
+	for (const item of result.content) {
+		if (item?.type === "image") count += 1;
+	}
+	return count;
 }
 
 function extractCodemodeOutputText(
@@ -1481,7 +1783,12 @@ export function createCodemodeToolRendererResolver(
 										? Math.max(renderState.runtimeCallCount, extractedCalls.length)
 										: renderState.runtimeCallCount
 									: extractedCalls.length;
-							const header = formatCodemodeHeader(code, theme as ThemeLike, count);
+							const header = formatCodemodeHeader(code, theme as ThemeLike, count, {
+								done: renderState?.runtimeDoneCount,
+								running: renderState?.runtimeRunningCount,
+								errors: renderState?.runtimeErrorCount,
+								isPartial: Boolean(context?.isPartial),
+							});
 							const inlineSummary = !hasOuterToolSummary(comp)
 								? extractToolSummaryArg(args)
 								: undefined;
@@ -1492,9 +1799,20 @@ export function createCodemodeToolRendererResolver(
 							if (isSettableText(container.children[0])) {
 								container.children[0].setText(titleText);
 							}
-							// Hide raw JavaScript source inside the codemode card.
+							// Hide raw JavaScript source when collapsed; reveal highlighted source on Ctrl+O expand.
 							if (container.children.length > 1) {
 								container.children.splice(1);
+							}
+							if (context?.expanded && code && code.trim()) {
+								const scriptSection = formatExpandedScriptSection(
+									code,
+									theme as ThemeLike,
+									getHighlighter(),
+								);
+								if (scriptSection) {
+									container.children.push(new Spacer(1));
+									container.children.push(new Text(scriptSection, 0, 0));
+								}
 							}
 							(comp as { invalidate?: () => void }).invalidate?.();
 						} catch {
@@ -1511,18 +1829,28 @@ export function createCodemodeToolRendererResolver(
 							const container = getTargetContainer(comp);
 							if (!container) return comp;
 
-							const details = result.details as { calls?: CodemodeCallRecord[] } | undefined;
+							const details = result.details as
+								| { calls?: CodemodeCallRecord[]; fullOutputPath?: unknown }
+								| undefined;
 							const calls = Array.isArray(details?.calls) ? details!.calls! : [];
+							const fullOutputPath =
+								typeof details?.fullOutputPath === "string" ? details.fullOutputPath.trim() : "";
 							const renderState = getCodemodeState(context);
 							if (renderState && calls.length > 0) {
 								renderState.runtimeCallCount = calls.length;
+								renderState.runtimeRunningCount = calls.filter((c) => c.status === "running").length;
+								renderState.runtimeErrorCount = calls.filter((c) => c.status === "error").length;
+								renderState.runtimeDoneCount = calls.length - renderState.runtimeRunningCount;
 							}
 
-							// Preserve Pi's localized `... (N earlier calls, <keyHint>)` line & bottom timer if present.
+							// Preserve Pi's localized `... (N earlier calls, <keyHint>)` line & restyle its expand hint.
+							const themeLike = theme as ThemeLike;
 							const firstTextComp = container.children.find((c) => isSettableText(c));
 							const firstLine = (getComponentText(firstTextComp) ?? "").split("\n", 1)[0];
 							const hintLine =
-								firstLine && firstLine.includes("earlier calls") ? firstLine : undefined;
+								firstLine && firstLine.includes("earlier calls")
+									? restyleEarlierCallsHint(firstLine, themeLike)
+									: undefined;
 							const lastChild = container.children[container.children.length - 1];
 							const timerComp = isTimerTextComponent(lastChild) ? lastChild : undefined;
 
@@ -1533,7 +1861,6 @@ export function createCodemodeToolRendererResolver(
 
 							const expanded = Boolean(options?.expanded);
 							const hl = getHighlighter();
-							const themeLike = theme as ThemeLike;
 							const nextChildren: unknown[] = [];
 							if (calls.length > 0) {
 								let extractedCalls = renderState?.extractedCalls;
@@ -1562,6 +1889,14 @@ export function createCodemodeToolRendererResolver(
 
 							if (!options?.isPartial) {
 								const rawOut = extractCodemodeOutputText(result);
+								const imageCount = countCodemodeResultImages(result);
+								const codeSource =
+									renderState?.code ??
+									(typeof (context as { args?: { code?: unknown } } | undefined)?.args?.code === "string"
+										? ((context as { args: { code: string } }).args.code)
+										: "");
+								const preferTypeScript =
+									Boolean(codeSource) && extractDiscoveryCallsFromCode(codeSource).length > 0;
 								if (Boolean(context?.isError)) {
 									if (rawOut) {
 										nextChildren.push(new Spacer(1));
@@ -1570,7 +1905,10 @@ export function createCodemodeToolRendererResolver(
 										);
 									}
 								} else if (rawOut) {
-									const previewCheck = unwrapCodemodeOutputText(rawOut, cwd);
+									const previewCheck = formatCodemodeOutputPreview(rawOut, expanded, themeLike, hl, {
+										cwd,
+										preferTypeScript,
+									});
 									if (previewCheck) {
 										nextChildren.push(new Spacer(1));
 										nextChildren.push(
@@ -1578,10 +1916,30 @@ export function createCodemodeToolRendererResolver(
 												formatCodemodeOutputPreview(rawOut, expanded, themeLike, hl, {
 													cwd,
 													width,
+													preferTypeScript,
 												}),
 											),
 										);
 									}
+								}
+								if (imageCount > 0) {
+									nextChildren.push(new Spacer(1));
+									nextChildren.push(
+										new Text(
+											`  ${fg(themeLike, "accent", "toolTitle", "🖼")} ${fg(themeLike, "muted", "toolOutput", `${imageCount} image${imageCount === 1 ? "" : "s"}`)}`,
+											0,
+											0,
+										),
+									);
+								}
+								if (fullOutputPath) {
+									nextChildren.push(
+										new Text(
+											`  ${fg(themeLike, "dim", "muted", "Full output: ")}${formatStyledPath(fullOutputPath, themeLike, cwd)}`,
+											0,
+											0,
+										),
+									);
 								}
 							}
 
