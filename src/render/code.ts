@@ -2,6 +2,7 @@ import { sliceByColumn } from "@earendil-works/pi-tui";
 import { state } from "../state.ts";
 import type { RenderContext } from "./context.ts";
 import { codeButtonText, codeButtonWidth } from "./code-action.ts";
+import { formatShadedDiffLine } from "./diff.ts";
 import { isMermaid, mermaidPendingNote, renderMermaid } from "./mermaid.ts";
 import { pad, visibleWidth } from "./util.ts";
 
@@ -43,13 +44,26 @@ export function renderCode(token: any, ctx: RenderContext): string[] {
 		const diagram = renderMermaid(source, ctx);
 		if (diagram) return diagram;
 	}
-	const highlighted = style.highlight(source, lang || undefined) ?? source.split("\n").map((l) => style.fg("mdCodeBlock", l));
+	const isShadedDiff = lang.toLowerCase() === "diff" && state.diffStyle === "shaded" && style.key !== "plain";
+	const rawDiffLines = isShadedDiff ? source.split("\n") : undefined;
+	const highlighted = rawDiffLines
+		? rawDiffLines
+		: (style.highlight(source, lang || undefined) ?? source.split("\n").map((l) => style.fg("mdCodeBlock", l)));
 
 	const width = Math.max(8, ctx.width);
 	const numberWidth = state.lineNumbers ? String(highlighted.length).length + 1 : 0;
 	const gutterWidth = numberWidth > 0 ? numberWidth + 1 : 1;
 	const inner = Math.max(4, width - gutterWidth - 1);
 	const bg = style.codeBg;
+	const styleDiffPiece = (piece: string, rawLine: string): string => {
+		if (/^\+\+\+\s/.test(rawLine)) return style.bold(style.fg("toolDiffAdded", piece));
+		if (/^---\s/.test(rawLine)) return style.bold(style.fg("toolDiffRemoved", piece));
+		if (/^@@\s/.test(rawLine)) return style.fg("accent", piece);
+		if (rawLine.startsWith("+")) return formatShadedDiffLine("added", piece, style.appearance, bg || BG_RESET);
+		if (rawLine.startsWith("-")) return formatShadedDiffLine("removed", piece, style.appearance, bg || BG_RESET);
+		if (rawLine.startsWith("diff ")) return style.bold(style.fg("accent", piece));
+		return style.fg("mdCodeBlock", piece);
+	};
 	const row = (gutter: string, content: string) =>
 		bg ? bg + withBackground(gutter + pad(content, inner) + " ", bg) + BG_RESET : (gutter + content).replace(/\s+$/, "");
 
@@ -66,6 +80,7 @@ export function renderCode(token: any, ctx: RenderContext): string[] {
 	lines.push(row(" ".repeat(gutterWidth), pad(sliceByColumn(label, 0, inner, true), inner, "right")));
 	highlighted.forEach((line, index) => {
 		const pieces = hardWrap(line, inner);
+		const rawLine = rawDiffLines?.[index];
 		pieces.forEach((piece, i) => {
 			let gutter: string;
 			if (numberWidth > 0) {
@@ -74,7 +89,7 @@ export function renderCode(token: any, ctx: RenderContext): string[] {
 			} else {
 				gutter = i === 0 ? " " : style.fg("dim", "↪");
 			}
-			lines.push(row(gutter, piece));
+			lines.push(row(gutter, rawLine !== undefined ? styleDiffPiece(piece, rawLine) : piece));
 		});
 	});
 	lines.push(row(" ".repeat(gutterWidth), ""));

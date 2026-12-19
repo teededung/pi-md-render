@@ -20,9 +20,10 @@ import { clearLexCache } from "./render/lexer.ts";
 import { depsDir, mermaidEngine } from "./render/mermaid.ts";
 import { cacheStats, clearBlockCache, RichMarkdown } from "./render/rich-markdown.ts";
 import { createCodemodeToolRendererResolver } from "./render/codemode.ts";
+import { createDiffToolRendererResolver } from "./render/diff.ts";
 import { createShellToolRendererResolver } from "./render/shell.ts";
 import { containsRenderArtifacts, sanitizeMessages } from "./sanitize.ts";
-import { bumpVersion, type MathMode, setRenderRequester, state } from "./state.ts";
+import { bumpVersion, type MathMode, normalizeDiffStyle, saveDiffStyle, setRenderRequester, state } from "./state.ts";
 import { createStyle, plainStyle, type Style } from "./style.ts";
 
 /**
@@ -53,7 +54,7 @@ function statusText(patchError?: string): string {
 	const avg = mathStats.rendered > 0 ? (mathStats.totalMs / mathStats.rendered).toFixed(1) : "–";
 	const richStatus = patchError ? `incompatible (${patchError})` : state.enabled ? "on" : "off";
 	return [
-		`rich markdown: ${richStatus}   math: ${state.math}   line numbers: ${state.lineNumbers ? "on" : "off"}   mermaid: ${state.mermaid ? "on" : "off"}   shell: ${state.shell ? "on" : "off"}`,
+		`rich markdown: ${richStatus}   math: ${state.math}   line numbers: ${state.lineNumbers ? "on" : "off"}   mermaid: ${state.mermaid ? "on" : "off"}   shell: ${state.shell ? "on" : "off"}   diff: ${state.diffStyle}`,
 		`math engine: ${mathjaxReady() ? `MathJax${mathjaxBundled() ? " (bundled)" : ""} + resvg` : mathjaxError() ? `unavailable (${mathjaxError()})` : "loading…"}`,
 		`TeX fallback: ${tex ? tex.name : "none"}   images: ${imageStatus()}`,
 		`text fonts: ${textFontStatus()}`,
@@ -88,6 +89,8 @@ const COMMANDS = [
 	{ value: "lines", label: "lines", description: "Toggle code block line numbers" },
 	{ value: "mermaid", label: "mermaid", description: "Toggle drawing mermaid blocks as diagrams" },
 	{ value: "shell", label: "shell", description: "Toggle rich color rendering for bash/powershell/codemode tool cards" },
+	{ value: "diff:pi", label: "diff:pi", description: "Use Pi's built-in foreground diff colors" },
+	{ value: "diff:shaded", label: "diff:shaded", description: "Use red/green shaded diff backgrounds without altering Pi's theme" },
 	{ value: "clear-cache", label: "clear-cache", description: "Drop cached renders and terminal images" },
 ];
 
@@ -114,6 +117,7 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 
 	pi.registerToolRenderer?.(createShellToolRendererResolver(currentHighlighter));
 	pi.registerToolRenderer?.(createCodemodeToolRendererResolver(currentHighlighter));
+	pi.registerToolRenderer?.(createDiffToolRendererResolver());
 
 	function currentStyle(): Style {
 		const theme = ui?.theme;
@@ -213,7 +217,7 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("better-render", {
-		description: "Rich Markdown / math / shell rendering: status | on | off | math:streaming|final|off | lines | mermaid | shell | clear-cache",
+		description: "Rich Markdown / math / shell / diff rendering: status | on | off | math:streaming|final|off | lines | mermaid | shell | diff:pi|shaded | clear-cache",
 		getArgumentCompletions: (prefix) => COMMANDS.filter((c) => c.value.startsWith(prefix.trim())),
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
@@ -230,6 +234,14 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 					return;
 				}
 				state.math = mode;
+			} else if (arg.startsWith("diff:")) {
+				const diffStyle = normalizeDiffStyle(arg.slice(5));
+				if (!diffStyle) {
+					ctx.ui.notify(`Unknown diff style "${arg.slice(5)}". Try: diff:pi, diff:shaded`, "error");
+					return;
+				}
+				state.diffStyle = diffStyle;
+				saveDiffStyle(diffStyle);
 			} else if (arg === "lines") {
 				state.lineNumbers = !state.lineNumbers;
 			} else if (arg === "mermaid") {

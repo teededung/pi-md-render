@@ -5,6 +5,8 @@
  * render output can be compared without ANSI noise.
  */
 
+import { state } from "./state.ts";
+
 /** The subset of pi's `Theme` class the renderers need. */
 export interface ThemeLike {
 	readonly name?: string;
@@ -36,6 +38,8 @@ export interface Style {
 	highlight: Highlighter;
 	/** Foreground color for formula images, as #rrggbb. */
 	readonly mathColor: string;
+	/** Host theme appearance used for adaptive diff palettes. */
+	readonly appearance?: "light" | "dark";
 }
 
 const XTERM_BASE = [
@@ -98,6 +102,7 @@ export function createStyle(theme: ThemeLike, highlight: Highlighter): Style {
 		safe(() => theme.getFgAnsi("mdHeading")),
 		safe(() => theme.getFgAnsi("mdCode")),
 		safe(() => theme.getFgAnsi("accent")),
+		state.diffStyle,
 	].join("|");
 	return {
 		key,
@@ -116,6 +121,7 @@ export function createStyle(theme: ThemeLike, highlight: Highlighter): Style {
 		headerBg,
 		highlight,
 		mathColor,
+		appearance: theme.appearance,
 	};
 }
 
@@ -133,5 +139,6 @@ export function plainStyle(): Style {
 		headerBg: "",
 		highlight: () => undefined,
 		mathColor: "#d4d4d4",
+		appearance: "dark",
 	};
 }

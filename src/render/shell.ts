@@ -19,6 +19,7 @@
 import type { ToolRendererResolver, ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { state } from "../state.ts";
 import type { Highlighter, ThemeLike } from "../style.ts";
+import { formatShadedDiffLine, safeBgAnsi } from "./diff.ts";
 
 export interface SettableText {
 	setText(text: string): void;
@@ -258,6 +259,7 @@ export function colorizeShellOutput(
 	rawOutput: string,
 	theme: ThemeLike,
 	highlight?: Highlighter,
+	options?: { cardBg?: string },
 ): string {
 	if (!rawOutput) return "";
 
@@ -333,11 +335,19 @@ export function colorizeShellOutput(
 		}
 		if (inUnifiedDiff) {
 			if (line.startsWith("+")) {
-				out.push(fg(theme, "toolDiffAdded", "success", line));
+				out.push(
+					state.diffStyle === "shaded"
+						? formatShadedDiffLine("added", line, theme.appearance, options?.cardBg)
+						: fg(theme, "toolDiffAdded", "success", line),
+				);
 				continue;
 			}
 			if (line.startsWith("-")) {
-				out.push(fg(theme, "toolDiffRemoved", "error", line));
+				out.push(
+					state.diffStyle === "shaded"
+						? formatShadedDiffLine("removed", line, theme.appearance, options?.cardBg)
+						: fg(theme, "toolDiffRemoved", "error", line),
+				);
 				continue;
 			}
 			if (line.startsWith("\\ ")) {
@@ -631,10 +641,16 @@ export function createShellToolRendererResolver(
 								Boolean(options?.isPartial),
 							);
 							if (!text || hasImages) return comp;
+							const bgToken = options?.isPartial
+								? "toolPendingBg"
+								: context?.isError || result?.isError
+									? "toolErrorBg"
+									: "toolSuccessBg";
 							const styledOutput = colorizeShellOutput(
 								text.replace(/\t/g, "   "),
 								theme as ThemeLike,
 								getHighlighter(),
+								{ cardBg: safeBgAnsi(theme as ThemeLike, bgToken) },
 							);
 							const children = (comp as unknown as { children?: any[] } | undefined)?.children;
 							if (!Array.isArray(children)) return comp;

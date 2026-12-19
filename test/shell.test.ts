@@ -66,6 +66,9 @@ test("git status -s and git diff --stat (screenshot regression) render green/red
 });
 
 test("unified git diff, commit/push/log, test runners, JSON, and compiler diagnostics colorize cleanly", () => {
+	const prevDiffStyle = state.diffStyle;
+	state.diffStyle = "pi";
+	try {
 	const theme = taggedTheme();
 	const sample = [
 		"diff --git a/src/a.ts b/src/a.ts",
@@ -142,6 +145,9 @@ test("unified git diff, commit/push/log, test runners, JSON, and compiler diagno
 	const diffULines = colorizeShellOutput(plainDiffU, theme).split("\n");
 	assert.equal(diffULines[0], "<b><toolDiffRemoved>--- old.txt\t2026-11-24</toolDiffRemoved></b>");
 	assert.equal(diffULines[1], "<b><toolDiffAdded>+++ new.txt\t2026-11-24</toolDiffAdded></b>");
+	} finally {
+		state.diffStyle = prevDiffStyle;
+	}
 });
 
 test("sanitizeShellTextKeepSgr and sanitizeLineSgrForBox preserve fg SGR while stripping unsafe escapes and bg resets", () => {
