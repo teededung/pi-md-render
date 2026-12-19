@@ -254,11 +254,22 @@ interface LexEntry {
 }
 
 const RECENT_LIMIT = 8;
-const recent: LexEntry[] = [];
 const REF_DEF = /^ {0,3}\[[^\]\n]+\]:/m;
 const REUSE_BLOCKS_KEPT = 2;
 
-export const lexStats = { full: 0, incremental: 0 };
+interface SharedLexStore {
+	recent: LexEntry[];
+	lexStats: { full: number; incremental: number };
+}
+
+const LEX_STORE_KEY = Symbol.for("pi-better-render.lex-cache");
+const lexStore: SharedLexStore = ((globalThis as Record<symbol, SharedLexStore | undefined>)[LEX_STORE_KEY] ??= {
+	recent: [],
+	lexStats: { full: 0, incremental: 0 },
+});
+
+const recent = lexStore.recent;
+export const lexStats = lexStore.lexStats;
 
 function offsetsOf(tokens: Token[]): number[] {
 	const offsets = [0];

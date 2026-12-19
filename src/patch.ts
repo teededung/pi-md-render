@@ -28,6 +28,7 @@ export interface PatchTarget {
 export interface PatchHandle {
 	installed: boolean;
 	reason?: string;
+	isActive(): boolean;
 	release(): void;
 }
 
@@ -117,16 +118,17 @@ export function applyPatch(
 ): PatchHandle {
 	const reason = probePatchCapability(target);
 	if (reason || !target || typeof target.updateContent !== "function") {
-		return { installed: false, reason: reason ?? "target unavailable", release() {} };
+		return { installed: false, reason: reason ?? "target unavailable", isActive: () => false, release() {} };
 	}
 	const proto = target as PatchedPrototype;
+	const isActive = () => proto[PATCH]?.factory === factory;
 	const release = () => {
 		if (proto[PATCH]?.factory === factory) removePatch(proto);
 	};
 	const existing = proto[PATCH];
 	if (existing && existing.version === PATCH_VERSION) {
 		existing.factory = factory;
-		return { installed: true, release };
+		return { installed: true, isActive, release };
 	}
 	if (existing) removePatch(proto);
 	const record: PatchRecord = { version: PATCH_VERSION, original: proto.updateContent!, factory };
@@ -143,7 +145,7 @@ export function applyPatch(
 		}
 	};
 	proto[PATCH] = record;
-	return { installed: true, release };
+	return { installed: true, isActive, release };
 }
 
 export function removePatch(target: PatchTarget | undefined = AssistantMessageComponent?.prototype): void {

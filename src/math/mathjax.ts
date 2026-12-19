@@ -44,16 +44,25 @@ interface Engine {
 	Resvg: any;
 }
 
-let engine: Engine | undefined;
-let loading: Promise<boolean> | undefined;
-let loadError: string | undefined;
+interface SharedMathJaxStore {
+	engine?: Engine;
+	loading?: Promise<boolean>;
+	loadError?: string;
+	library?: any;
+	svgCache: Map<string, { svg: string; widthEx: number; heightEx: number } | MathError>;
+}
+
+const MATHJAX_STORE_KEY = Symbol.for("pi-better-render.mathjax");
+const mjStore: SharedMathJaxStore = ((globalThis as Record<symbol, SharedMathJaxStore | undefined>)[MATHJAX_STORE_KEY] ??= {
+	svgCache: new Map(),
+});
 
 export function mathjaxReady(): boolean {
-	return engine !== undefined;
+	return mjStore.engine !== undefined;
 }
 
 export function mathjaxError(): string | undefined {
-	return loadError;
+	return mjStore.loadError;
 }
 
 /** Common LaTeX macros that no MathJax package defines. */
@@ -91,15 +100,13 @@ function loadLibrary(): any {
 }
 
 export function mathjaxBundled(): boolean {
-	return library?.bundled === true;
+	return mjStore.library?.bundled === true;
 }
-
-let library: any;
 
 function createEngine(): Engine {
 	const require = createRequire(import.meta.url);
-	library = loadLibrary();
-	const { mathjax, liteAdaptor, RegisterHTMLHandler, TeX, SVG, MathJaxNewcmFont, packages: PACKAGES } = library;
+	mjStore.library = loadLibrary();
+	const { mathjax, liteAdaptor, RegisterHTMLHandler, TeX, SVG, MathJaxNewcmFont, packages: PACKAGES } = mjStore.library;
 	const { Resvg } = require("@resvg/resvg-js");
 
 	const adaptor = liteAdaptor({ cjkCharWidth: 1, unknownCharWidth: 0.6, unknownCharHeight: 0.8 });
@@ -139,35 +146,36 @@ function createEngine(): Engine {
 
 /** Load MathJax + resvg (idempotent). Resolves false if the packages are unavailable. */
 export function loadMathJax(): Promise<boolean> {
-	if (engine) return Promise.resolve(true);
-	loading ??= new Promise<boolean>((resolve) => {
+	if (mjStore.engine) return Promise.resolve(true);
+	mjStore.loading ??= new Promise<boolean>((resolve) => {
 		setTimeout(() => {
 			try {
-				engine = createEngine();
+				mjStore.engine = createEngine();
 				resolve(true);
 			} catch (error) {
-				loadError = error instanceof Error ? error.message : String(error);
+				mjStore.loadError = error instanceof Error ? error.message : String(error);
 				resolve(false);
 			}
 		}, 0);
 	});
-	return loading;
+	return mjStore.loading;
 }
 
 /** Synchronous load for tests and benchmarks. */
 export function loadMathJaxSync(): void {
-	engine ??= createEngine();
+	mjStore.engine ??= createEngine();
 }
 
-const svgCache = new Map<string, { svg: string; widthEx: number; heightEx: number } | MathError>();
+const svgCache = mjStore.svgCache;
 
 function svgFor(tex: string, display: boolean): { svg: string; widthEx: number; heightEx: number } {
-	if (!engine) throw new MathError("MathJax not loaded");
+	const activeEngine = mjStore.engine;
+	if (!activeEngine) throw new MathError("MathJax not loaded");
 	const key = `${display ? "D" : "I"}\0${tex}`;
 	let entry = svgCache.get(key);
 	if (!entry) {
 		try {
-			const svg = engine.toSvg(tex, display);
+			const svg = activeEngine.toSvg(tex, display);
 			const widthEx = Number(/\swidth="([\d.]+)ex"/.exec(svg)?.[1]);
 			const heightEx = Number(/\sheight="([\d.]+)ex"/.exec(svg)?.[1]);
 			if (!(widthEx > 0) || !(heightEx > 0)) throw new MathError("SVG without ex dimensions");
@@ -199,9 +207,10 @@ export function centeredCanvas(inner: string, contentW: number, contentH: number
 }
 
 export function rasterizeSvg(svg: string): Buffer {
-	if (!engine) throw new MathError("resvg not loaded");
-	return engine.Resvg
-		? new engine.Resvg(svg, {
+	const activeEngine = mjStore.engine;
+	if (!activeEngine) throw new MathError("resvg not loaded");
+	return activeEngine.Resvg
+		? new activeEngine.Resvg(svg, {
 				font: svg.includes("<text") ? textFontOptions(svg) : { loadSystemFonts: false },
 				shapeRendering: 2,
 				textRendering: 2,

@@ -21,16 +21,39 @@ interface Placed extends Raster {
 const MAX_BLOCK_ROWS = 24;
 const CACHE_LIMIT = 1500;
 
-const rasters = new Map<string, Placed | MathError>();
-/** TeX-engine results (PNG + pixel size), keyed without layout so they survive resizes. */
-const texResults = new Map<string, { png: string; width: number; height: number } | Error | "pending">();
+interface SharedFormulaStore {
+	rasters: Map<string, Placed | MathError>;
+	texResults: Map<string, { png: string; width: number; height: number } | Error | "pending">;
+	mathStats: { rendered: number; failed: number; texRendered: number; totalMs: number };
+	deferredForMathJax: boolean;
+}
 
-export const mathStats = { rendered: 0, failed: 0, texRendered: 0, totalMs: 0 };
+const FORMULA_STORE_KEY = Symbol.for("pi-better-render.formula-cache");
+const formulaStore: SharedFormulaStore = ((globalThis as Record<symbol, SharedFormulaStore | undefined>)[FORMULA_STORE_KEY] ??= {
+	rasters: new Map(),
+	texResults: new Map(),
+	mathStats: { rendered: 0, failed: 0, texRendered: 0, totalMs: 0 },
+	deferredForMathJax: false,
+});
+
+const rasters = formulaStore.rasters;
+/** TeX-engine results (PNG + pixel size), keyed without layout so they survive resizes. */
+const texResults = formulaStore.texResults;
+
+export const mathStats = formulaStore.mathStats;
+
+/** Returns true if at least one formula fell back while MathJax was still loading, and clears the flag. */
+export function consumeDeferredMathFormulas(): boolean {
+	const had = formulaStore.deferredForMathJax;
+	formulaStore.deferredForMathJax = false;
+	return had;
+}
 
 export function clearFormulaCache(): void {
 	rasters.clear();
 	texResults.clear();
 	mathStats.rendered = mathStats.failed = mathStats.texRendered = mathStats.totalMs = 0;
+	formulaStore.deferredForMathJax = false;
 }
 
 export function imagesAvailable(): boolean {
@@ -128,8 +151,14 @@ function fallbackToTex(
 }
 
 export function createMathRenderer(getColor: () => string): MathRenderer {
-	const active = (streaming: boolean) =>
-		state.math !== "off" && !(state.math === "final" && streaming) && mathjaxReady() && imagesAvailable();
+	const active = (streaming: boolean) => {
+		if (state.math === "off" || (state.math === "final" && streaming) || !imagesAvailable()) return false;
+		if (!mathjaxReady()) {
+			formulaStore.deferredForMathJax = true;
+			return false;
+		}
+		return true;
+	};
 
 	const place = (tex: string, display: boolean, maxColumns: number, maxRows: number): Placed | undefined => {
 		const color = getColor();

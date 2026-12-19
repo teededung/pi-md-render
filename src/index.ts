@@ -11,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, copyToClipboard, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { textFontStatus } from "./math/cjk-font.ts";
-import { createMathRenderer, mathStats, clearFormulaCache } from "./math/formula.ts";
+import { createMathRenderer, mathStats, clearFormulaCache, consumeDeferredMathFormulas } from "./math/formula.ts";
 import { type AltScreenTarget, deleteImages, forgetImages, imageMode, installFrameHook, installOrcaAltScreenPatch } from "./math/kitty.ts";
 import { loadMathJax, mathjaxBundled, mathjaxError, mathjaxReady } from "./math/mathjax.ts";
 import { detectTexBackend } from "./math/tex-backend.ts";
@@ -125,7 +125,7 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 		return createStyle(theme, currentHighlighter());
 	}
 
-	/** Re-render every message (after a mode switch, theme change or MathJax finishing to load). */
+	/** Re-render every message (after a mode switch, theme change or clear-cache). */
 	function refreshAll(): void {
 		bumpVersion();
 		try {
@@ -135,6 +135,43 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 			// TUI gone (shutdown)
 		}
 	}
+
+	/** Request a frame without invalidating non-Markdown tool cards (used when math.key changes). */
+	function refreshMarkdownOnly(): void {
+		try {
+			tui?.requestRender?.();
+		} catch {
+			// TUI gone (shutdown)
+		}
+	}
+
+	let activePatch: PatchHandle | undefined;
+	function installMarkdownPatch(): PatchHandle {
+		releasePatch?.();
+		const handle: PatchHandle = applyPatch((text, paddingX, streaming, transform) => {
+			if (ui) lastStyle = currentStyle();
+			return new RichMarkdown(text, {
+				style: lastStyle,
+				getStyle: () => lastStyle,
+				math,
+				streaming,
+				paddingX,
+				transform,
+				getCopyCode: () => (tui?.mode === "fullscreen" ? copyToClipboard : undefined),
+				onCopyError: (error) => ui?.notify(`Could not copy code: ${error instanceof Error ? error.message : String(error)}`, "error"),
+				requestRender: () => tui?.requestRender?.(),
+			});
+		});
+		activePatch = handle;
+		releasePatch = handle.release;
+		patchError = handle.reason;
+		return handle;
+	}
+
+	// Install before Pi's `beforeSessionStart` (`rebuildChatFromMessages` on /reload)
+	// so rebuilt assistant messages are created directly with RichMarkdown instead of
+	// requiring a full `tui.invalidate()` pass across thousands of tool cards.
+	installMarkdownPatch();
 
 	/** Grab pi's TUI instance through a widget factory, then remove the widget again. */
 	function captureTui(ctx: ExtensionContext): void {
@@ -164,40 +201,48 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		if (!ctx.hasUI) return;
+		if (!ctx.hasUI) {
+			releasePatch?.();
+			releasePatch = undefined;
+			activePatch = undefined;
+			return;
+		}
 		ui = ctx.ui;
 		lastStyle = currentStyle();
 		captureTui(ctx);
-		releasePatch?.();
-		const handle: PatchHandle = applyPatch((text, paddingX, streaming, transform) => {
-			lastStyle = currentStyle();
-			return new RichMarkdown(text, {
-				style: lastStyle, math, streaming, paddingX, transform,
-				copyCode: tui?.mode === "fullscreen" ? copyToClipboard : undefined,
-				onCopyError: (error) => ui?.notify(`Could not copy code: ${error instanceof Error ? error.message : String(error)}`, "error"),
-				requestRender: () => tui?.requestRender?.(),
-			});
-		});
-		releasePatch = handle.release;
-		patchError = handle.reason;
+		const alreadyPatched = Boolean(releasePatch && activePatch?.installed && activePatch.isActive());
+		const handle = alreadyPatched ? activePatch! : installMarkdownPatch();
 		if (!handle.installed && handle.reason) {
 			ctx.ui.notify(`pi-better-render disabled: ${handle.reason}`, "warning");
 		}
-		refreshAll();
-		void loadMathJax().then((ok) => {
-			debugLog(ok ? "MathJax loaded" : `MathJax unavailable: ${mathjaxError()}`);
-			if (ok) refreshAll();
-		});
+		if (!alreadyPatched) {
+			refreshAll();
+		} else {
+			refreshMarkdownOnly();
+		}
+		if (!mathjaxReady()) {
+			void loadMathJax().then((ok) => {
+				debugLog(ok ? "MathJax loaded" : `MathJax unavailable: ${mathjaxError()}`);
+				// Only trigger a frame when at least one formula actually waited for MathJax.
+				// RichMarkdown's version key includes math.key (mathjaxReady 0 -> 1), so
+				// requestRender() re-renders Markdown without invalidating tool cards.
+				if (ok && consumeDeferredMathFormulas()) refreshMarkdownOnly();
+			});
+		}
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
+		const isReload = (event as { reason?: unknown } | undefined)?.reason === "reload";
 		releasePatch?.();
 		releasePatch = undefined;
+		activePatch = undefined;
 		uninstallFrameHook?.();
 		uninstallFrameHook = undefined;
 		uninstallOrcaAltScreenPatch?.();
 		uninstallOrcaAltScreenPatch = undefined;
-		dropCaches(false);
+		if (!isReload) {
+			dropCaches(false);
+		}
 		releaseRequester?.();
 		releaseRequester = undefined;
 		tui = undefined;

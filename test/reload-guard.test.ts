@@ -63,6 +63,9 @@ declare global {
 
 const { applyPatch, isPatched, probePatchCapability, removePatch } = await import("../src/patch.ts");
 const { installFrameHook } = await import("../src/math/kitty.ts");
+const { clearBlockCache, cacheStats } = await import("../src/render/rich-markdown.ts");
+const { clearFormulaCache, consumeDeferredMathFormulas, createMathRenderer } = await import("../src/math/formula.ts");
+const { mathjaxReady } = await import("../src/math/mathjax.ts");
 const { requestRender } = await import("../src/state.ts");
 const { default: piBetterRender } = await import("../src/index.ts");
 
@@ -225,4 +228,149 @@ test("applyPatch unwraps thinking MouseRegion and clears thinkingVisibilityOverr
 	);
 
 	handle.release();
+});
+
+test("reload installs patch before rebuildChatFromMessages, avoids tui.invalidate(), preserves blockCache, and applies session_start theme lazily", async () => {
+	removePatch();
+	clearBlockCache();
+
+	type Handlers = Record<string, (event: unknown, ctx: any) => unknown>;
+	const makePi = () => {
+		const handlers: Handlers = {};
+		return {
+			pi: {
+				on(event: string, fn: (event: unknown, ctx: any) => unknown) {
+					handlers[event] = fn;
+					return () => {};
+				},
+				registerCommand() {},
+			},
+			handlers,
+		};
+	};
+
+	const terminal = { write: (_data: string) => {} };
+	let invalidateCalls = 0;
+	let requestRenderCalls = 0;
+	const themed = {
+		name: "reload-test-theme",
+		appearance: "dark" as const,
+		fg: (color: string, text: string) => `<${color}>${text}</${color}>`,
+		bold: (t: string) => `<b>${t}</b>`,
+		italic: (t: string) => `<i>${t}</i>`,
+		underline: (t: string) => `<u>${t}</u>`,
+		getFgAnsi: () => "\x1b[38;2;220;220;220m",
+		getBgAnsi: () => "",
+	};
+	const makeCtx = (hasUI = true) => ({
+		hasUI,
+		ui: {
+			theme: themed,
+			notify() {},
+			setStatus() {},
+			setWidget(_key: string, content: ((tui: any) => Component) | undefined) {
+				if (content) {
+					content({
+						mode: "fullscreen",
+						terminal,
+						invalidate() {
+							invalidateCalls += 1;
+						},
+						requestRender() {
+							requestRenderCalls += 1;
+						},
+					});
+				}
+			},
+		},
+	});
+
+	// 1. Initial startup and render populate blockCache
+	const r1 = makePi();
+	piBetterRender(r1.pi as any);
+	r1.handlers.session_start?.({ reason: "startup" }, makeCtx(true));
+	const msg1 = new FakeAssistantMessageComponent();
+	msg1.updateContent("**cached across reload**", false);
+	const lines1 = msg1.contentContainer.children[0]!.render(80);
+	assert.ok(lines1.some((l) => l.includes("<b>cached across reload</b>")), "initial render must apply theme");
+
+	// 2. Exact Pi /reload order:
+	//    (a) old runtime session_shutdown({ reason: "reload" })
+	//    (b) new runtime factory piBetterRender(r2)
+	//    (c) Pi rebuildChatFromMessages() creates AssistantMessageComponent BEFORE session_start!
+	//    (d) new runtime session_start({ reason: "reload" })
+	//    (e) Pi renders the rebuilt chatContainer
+	r1.handlers.session_shutdown?.({ reason: "reload" }, makeCtx(true));
+
+	const r2 = makePi();
+	piBetterRender(r2.pi as any);
+	assert.equal(isPatched(), true, "patch must already be active before rebuildChatFromMessages runs");
+
+	const rebuiltMsg = new FakeAssistantMessageComponent();
+	rebuiltMsg.updateContent("**cached across reload**", false);
+	assert.equal(
+		rebuiltMsg.contentContainer.children[0] instanceof Markdown,
+		false,
+		"rebuilt AssistantMessageComponent must already be swapped to RichMarkdown before session_start",
+	);
+
+	invalidateCalls = 0;
+	requestRenderCalls = 0;
+	const hitsBefore = cacheStats.hits;
+	const missesBefore = cacheStats.misses;
+	r2.handlers.session_start?.({ reason: "reload" }, makeCtx(true));
+	// Wait briefly for any async loadMathJax().then(...) microtasks/timers
+	await new Promise((resolve) => setTimeout(resolve, 60));
+
+	assert.equal(
+		invalidateCalls,
+		0,
+		"session_start(reload) and loadMathJax on non-math session must NOT call tui.invalidate() across all chat components",
+	);
+
+	// First render of the rebuilt RichMarkdown uses the theme captured in session_start AND hits blockCache!
+	const lines2 = rebuiltMsg.contentContainer.children[0]!.render(80);
+	assert.deepEqual(lines2, lines1, "rebuilt RichMarkdown must render with live theme captured in session_start");
+	assert.ok(cacheStats.hits > hitsBefore, "reload must hit preserved blockCache");
+	assert.equal(cacheStats.misses, missesBefore, "reload of identical block must have 0 blockCache misses");
+
+	// 3. Headless session_start (hasUI: false) releases early factory patch cleanly
+	r2.handlers.session_shutdown?.({ reason: "exit" }, makeCtx(true));
+	assert.equal(isPatched(), false);
+
+	const r3 = makePi();
+	piBetterRender(r3.pi as any);
+	assert.equal(isPatched(), true);
+	r3.handlers.session_start?.({ reason: "startup" }, makeCtx(false));
+	assert.equal(isPatched(), false, "headless session_start must release early patch");
+});
+
+test("deferred math tracking flags only when a formula actually waits for MathJax", () => {
+	clearFormulaCache();
+	assert.equal(consumeDeferredMathFormulas(), false);
+
+	// Temporarily hide MathJax engine in the shared store to simulate pre-load state
+	const mjKey = Symbol.for("pi-better-render.mathjax");
+	const mjStore = (globalThis as Record<symbol, { engine?: unknown } | undefined>)[mjKey];
+	const savedEngine = mjStore?.engine;
+	const savedImages = process.env.PI_BETTER_RENDER_IMAGES;
+	try {
+		if (mjStore) mjStore.engine = undefined;
+		process.env.PI_BETTER_RENDER_IMAGES = "placeholder";
+		assert.equal(mathjaxReady(), false);
+
+		const math = createMathRenderer(() => "#ffffff");
+		// No formula evaluated -> nothing deferred
+		assert.equal(consumeDeferredMathFormulas(), false);
+
+		// Evaluating a formula while MathJax is loading marks it deferred
+		assert.equal(math.inline("x^2", false, false), undefined);
+		assert.equal(consumeDeferredMathFormulas(), true);
+		// Consuming clears the flag
+		assert.equal(consumeDeferredMathFormulas(), false);
+	} finally {
+		if (mjStore) mjStore.engine = savedEngine;
+		if (savedImages === undefined) delete process.env.PI_BETTER_RENDER_IMAGES;
+		else process.env.PI_BETTER_RENDER_IMAGES = savedImages;
+	}
 });

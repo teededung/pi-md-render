@@ -18,10 +18,22 @@ export type MarkdownTransform = (markdown: string, availableWidth: number) => st
 
 const BLOCK_CACHE_LIMIT = 4000;
 type RenderedBlock = { lines: string[]; actions: CodeAction[] };
-const blockCache = new Map<string, RenderedBlock>();
+
+interface SharedBlockStore {
+	blockCache: Map<string, RenderedBlock>;
+	cacheStats: { hits: number; misses: number };
+}
+
+const BLOCK_STORE_KEY = Symbol.for("pi-better-render.block-cache");
+const blockStore: SharedBlockStore = ((globalThis as Record<symbol, SharedBlockStore | undefined>)[BLOCK_STORE_KEY] ??= {
+	blockCache: new Map(),
+	cacheStats: { hits: 0, misses: 0 },
+});
+
+const blockCache = blockStore.blockCache;
 const byToken = new WeakMap<object, { context: string; block: RenderedBlock }>();
 
-export const cacheStats = { hits: 0, misses: 0 };
+export const cacheStats = blockStore.cacheStats;
 
 function cached(key: string, compute: () => RenderedBlock): RenderedBlock {
 	const hit = blockCache.get(key);
@@ -49,11 +61,15 @@ export function clearBlockCache(): void {
 
 export interface RichMarkdownOptions {
 	style: Style;
+	/** Optional lazy style accessor so components built before `session_start` pick up the live theme on first render. */
+	getStyle?: () => Style;
 	math: MathRenderer;
 	streaming: boolean;
 	paddingX: number;
 	transform?: MarkdownTransform;
 	copyCode?: (code: string) => Promise<void>;
+	/** Optional lazy copyCode accessor resolved against the live TUI mode at render/click time. */
+	getCopyCode?: () => ((code: string) => Promise<void>) | undefined;
 	onCopyError?: (error: unknown) => void;
 	requestRender?: () => void;
 }
@@ -63,7 +79,8 @@ export function renderMarkdown(markdown: string, width: number, options: Omit<Ri
 	const { style, math, streaming } = options;
 	const tokens = lex(markdown, streaming);
 	const ctx: RenderContext = { style, math, width, streaming, listDepth: 0 };
-	const base = `${width}\0${style.key}\0${math.key}\0${state.version}\0${state.lineNumbers ? 1 : 0}${state.mermaid ? 1 : 0}\0`;
+	const baseCommon = `${width}\0${style.key}\0${state.version}\0${state.lineNumbers ? 1 : 0}${state.mermaid ? 1 : 0}\0`;
+	const baseWithMath = `${baseCommon}${math.key}\0`;
 	const lastIndex = tokens.length - 1;
 	const lines: string[] = [];
 	tokens.forEach((token: any, i) => {
@@ -72,7 +89,14 @@ export function renderMarkdown(markdown: string, width: number, options: Omit<Ri
 		// blocks render exactly as in the final message (and share its cache entries),
 		// unless math is deferred until message_end.
 		const phase = !streaming ? "f" : i === lastIndex ? "s" : state.math === "final" ? "m" : "f";
-		const context = base + phase + (actions ? "buttons" : "plain");
+		const raw = typeof token.raw === "string" ? token.raw : "";
+		const hasMathSyntax =
+			token.type === "blockMath" ||
+			raw.includes("$") ||
+			raw.includes("\\(") ||
+			raw.includes("\\[") ||
+			raw.includes("\\begin{");
+		const context = (hasMathSyntax ? baseWithMath : baseCommon) + phase + (actions ? "buttons" : "plain");
 		// Fast path: incremental lexing hands back the same token objects for the
 		// stable prefix, so identity lookups avoid hashing long block sources.
 		const known = byToken.get(token);
@@ -110,9 +134,19 @@ export class RichMarkdown implements Component {
 		private readonly options: RichMarkdownOptions,
 	) {}
 
+	private resolveStyle(): Style {
+		return this.options.getStyle ? this.options.getStyle() : this.options.style;
+	}
+
+	private resolveCopyCode(): ((code: string) => Promise<void>) | undefined {
+		return this.options.getCopyCode ? this.options.getCopyCode() : this.options.copyCode;
+	}
+
 	render(width: number): string[] {
-		const version = `${this.options.style.key}\0${this.options.math.key}\0${state.version}`;
-		if (width === this.cacheWidth && version === this.cacheVersion) return this.withFeedback();
+		const style = this.resolveStyle();
+		const copyCode = this.resolveCopyCode();
+		const version = `${style.key}\0${this.options.math.key}\0${state.version}\0${copyCode ? 1 : 0}`;
+		if (width === this.cacheWidth && version === this.cacheVersion) return this.withFeedback(style);
 
 		const padding = Math.max(0, this.options.paddingX);
 		const contentWidth = Math.max(1, width - padding * 2);
@@ -125,7 +159,7 @@ export class RichMarkdown implements Component {
 		const prefix = " ".repeat(padding);
 		const actions: CodeAction[] = [];
 		const lines = markdown.trim()
-			? renderMarkdown(markdown, contentWidth, this.options, this.options.copyCode ? actions : undefined).map((line) => (line ? prefix + line : line))
+			? renderMarkdown(markdown, contentWidth, { ...this.options, style, copyCode }, copyCode ? actions : undefined).map((line) => (line ? prefix + line : line))
 			: [];
 		this.actions = actions.map((action) => ({ ...action, x: action.x + padding }));
 		this.pressed = undefined;
@@ -137,20 +171,20 @@ export class RichMarkdown implements Component {
 		return lines;
 	}
 
-	private withFeedback(): string[] {
+	private withFeedback(style: Style): string[] {
 		if (!this.feedback) return this.cacheLines;
 		const { action, status } = this.feedback;
 		const lines = [...this.cacheLines];
 		const line = lines[action.y];
 		if (line === undefined) return lines;
 		lines[action.y] = sliceByColumn(line, 0, action.x, true)
-			+ this.options.style.fg("accent", codeButtonText(status))
+			+ style.fg("accent", codeButtonText(status))
 			+ sliceByColumn(line, action.x + action.width, visibleWidth(line), true);
 		return lines;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (!this.options.copyCode || event.button !== "left" || event.shift || event.alt || event.ctrl) return;
+		if (!this.resolveCopyCode() || event.button !== "left" || event.shift || event.alt || event.ctrl) return;
 		const hit = this.actions.find((action) => event.y === action.y && event.x >= action.x && event.x < action.x + action.width);
 		if (event.type === "press" && hit) {
 			this.pressed = hit;
@@ -170,10 +204,11 @@ export class RichMarkdown implements Component {
 	}
 
 	private async copy(action: CodeAction): Promise<void> {
-		if (this.copying) return;
+		const copyCode = this.resolveCopyCode();
+		if (this.copying || !copyCode) return;
 		this.copying = true;
 		try {
-			await this.options.copyCode!(action.code);
+			await copyCode(action.code);
 		} catch (error) {
 			this.feedback = undefined;
 			this.options.requestRender?.();

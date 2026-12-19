@@ -177,11 +177,30 @@ export function setKittyWriter(fn: Writer | undefined): void {
 }
 
 const REGISTRY_LIMIT = 4000;
-const registry = new Map<number, ImageData>();
+const ID_MIN = 0x100000;
+const ID_MAX = 0xfffff0;
+const randomBase = () => ID_MIN + Math.floor(Math.random() * (ID_MAX - ID_MIN));
+
+interface SharedKittyStore {
+	registry: Map<number, ImageData>;
+	sent: Set<number>;
+	placed: Set<number>;
+	nextId: number;
+}
+
+const KITTY_STORE_KEY = Symbol.for("pi-better-render.kitty-store");
+const kittyStore: SharedKittyStore = ((globalThis as Record<symbol, SharedKittyStore | undefined>)[KITTY_STORE_KEY] ??= {
+	registry: new Map(),
+	sent: new Set(),
+	placed: new Set(),
+	nextId: randomBase(),
+});
+
+const registry = kittyStore.registry;
 /** Images whose data the terminal has. */
-const sent = new Set<number>();
+const sent = kittyStore.sent;
 /** Images whose virtual placement exists (placeholder mode). */
-const placed = new Set<number>();
+const placed = kittyStore.placed;
 let hooked = false;
 
 /** Make an image known. Without a frame hook it is sent immediately. */
@@ -581,17 +600,12 @@ export function deleteImages(write: Writer | undefined = directWriter): void {
 	if (out) write?.(out);
 }
 
-const ID_MIN = 0x100000;
-const ID_MAX = 0xfffff0;
-const randomBase = () => ID_MIN + Math.floor(Math.random() * (ID_MAX - ID_MIN));
-let nextId = randomBase();
-
 /**
  * 24-bit image ids (encoded in the placeholder's truecolor foreground).
  * Images outlive the process, so each run starts at a random point of the
  * whole range to keep clear of ids an earlier run left in the scrollback.
  */
 export function allocateId(): number {
-	nextId = nextId >= ID_MAX ? randomBase() : nextId + 1;
-	return nextId;
+	kittyStore.nextId = kittyStore.nextId >= ID_MAX ? randomBase() : kittyStore.nextId + 1;
+	return kittyStore.nextId;
 }
