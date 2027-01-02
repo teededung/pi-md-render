@@ -125,6 +125,83 @@ test("extractCallsFromCode and parseCallArgsLenient recover toolSummary and full
 	assert.doesNotMatch(rendered, /toolSummary/);
 });
 
+test("stale codemode shutdown leaves replacement refreshes running", (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+	function runtime() {
+		const resolver = createCodemodeToolRendererResolver(() => () => undefined);
+		const renderer = resolver("codemode", () => ({
+			renderCall() {
+				const container = new Container();
+				container.addChild(new Text("codemode", 0, 0));
+				return container;
+			},
+		}))!;
+		const invalidate = t.mock.fn();
+		const row = renderer.renderCall!({ code: "a" }, taggedTheme(), {
+			state: {}, argsComplete: false, isPartial: true, invalidate,
+		});
+		row.render(200);
+		return { row, invalidate, shutdown: resolver.clearRefreshes };
+	}
+	const old = runtime();
+	const replacement = runtime();
+	old.shutdown();
+	t.mock.timers.tick(10_000);
+	assert.equal(old.invalidate.mock.callCount(), 0);
+	assert.equal(replacement.invalidate.mock.callCount(), 1);
+	replacement.row.render(200);
+	t.mock.timers.tick(1000);
+	assert.equal(replacement.invalidate.mock.callCount(), 2);
+	replacement.shutdown();
+});
+
+test("collapsed codemode tracks streaming input, idle time and cleanup", (t) => {
+	t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+	const theme = { ...taggedTheme(), fg: (_: string, text: string) => text, bold: (text: string) => text };
+	const resolver = createCodemodeToolRendererResolver(() => () => undefined);
+	const renderer = resolver("codemode", () => ({
+		renderCall({ code }) {
+			const container = new Container();
+			container.addChild(new Text("codemode", 0, 0));
+			container.addChild(new Text(code, 0, 0));
+			return container;
+		},
+	}))!;
+	let refreshes = 0;
+	const context = {
+		state: {}, argsComplete: false, executionStarted: false, isPartial: true,
+		expanded: false, isError: false, invalidate: () => refreshes++,
+	};
+	const draw = (code: string, width = 80) => renderer.renderCall!({ code }, theme, context).render(width).join("\n");
+	assert.match(draw("a"), /Writing · 1 char · 1 line$/);
+	assert.match(draw("abc🔥\nd"), /Writing · 6 chars · 2 lines$/);
+	t.mock.timers.tick(9999);
+	assert.equal(refreshes, 0);
+	assert.doesNotMatch(draw("abc🔥\nd"), /idle/);
+	t.mock.timers.tick(1);
+	assert.equal(refreshes, 1);
+	assert.match(draw("abc🔥\nd"), /10s idle$/);
+	t.mock.timers.tick(1000);
+	assert.equal(refreshes, 2);
+	assert.match(draw("abc🔥\nd", 42), /^.*6c · 11s idle$/);
+	assert.match(draw("abc🔥\ne"), /6 chars · 2 lines$/);
+	context.expanded = true;
+	assert.match(draw("const x = 1;"), /const x/);
+	context.expanded = false;
+	for (const flag of ["argsComplete", "executionStarted", "isError"] as const) {
+		assert.match(draw("tools.read({})"), /Writing/);
+		context[flag] = true;
+		assert.doesNotMatch(draw("tools.read({})"), /Writing/);
+		context[flag] = false;
+		t.mock.timers.tick(11000);
+		assert.equal(refreshes, 2);
+	}
+	draw("pending");
+	resolver.clearRefreshes();
+	t.mock.timers.tick(11000);
+	assert.equal(refreshes, 2);
+});
+
 test("createCodemodeToolRendererResolver hides JS source and tuiText output while framing single-style nested calls", () => {
 	const theme = taggedTheme();
 	const resolver = createCodemodeToolRendererResolver(() => (code, lang) => [

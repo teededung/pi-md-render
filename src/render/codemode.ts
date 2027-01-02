@@ -10,13 +10,14 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative as relativePath, resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ToolRendererResolver, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import type { ToolRendererResolver } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
 	getCapabilities,
 	hyperlink,
 	Spacer,
 	Text,
+	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { state } from "../state.ts";
@@ -47,7 +48,14 @@ export interface ExtractedCodeCall {
 	args: Record<string, unknown>;
 }
 
+interface WritingProgress {
+	code: string;
+	updatedAt: number;
+	timer?: NodeJS.Timeout;
+}
+
 interface CodemodeRenderState {
+	writing?: WritingProgress;
 	code?: string;
 	extractedCalls?: ExtractedCodeCall[];
 	runtimeCallCount?: number;
@@ -103,6 +111,40 @@ function getCodemodeState(context: unknown): CodemodeRenderState | undefined {
 	const bag = rawState as Record<symbol, CodemodeRenderState | undefined>;
 	bag[CODEMODE_STATE] ??= {};
 	return bag[CODEMODE_STATE];
+}
+
+function writingHeader(
+	writing: WritingProgress,
+	theme: ThemeLike,
+	invalidate: () => void,
+	pendingRefreshes: Set<NodeJS.Timeout>,
+): Component {
+	const chars = Array.from(writing.code).length;
+	const lines = writing.code ? 1 + (writing.code.match(/\n/g)?.length ?? 0) : 0;
+	const title = formatCodemodeHeader("", theme) + fg(theme, "accent", "muted", " · Writing");
+	const counts = ` · ${chars.toLocaleString("en-US")} char${chars === 1 ? "" : "s"} · ${lines} line${lines === 1 ? "" : "s"}`;
+	return {
+		invalidate() {},
+		render(width) {
+			const elapsed = Date.now() - writing.updatedAt;
+			const idle = Math.floor(elapsed / 1000);
+			// Only rearm on render, so a detached row cannot keep refreshing itself.
+			if (!writing.timer) {
+				const delay = idle < 10 ? 10_000 - elapsed : 1000 - (elapsed % 1000);
+				const timer = setTimeout(() => {
+					pendingRefreshes.delete(timer);
+					writing.timer = undefined;
+					invalidate();
+				}, delay);
+				timer.unref();
+				pendingRefreshes.add(timer);
+				writing.timer = timer;
+			}
+			const warning = idle >= 10 ? fg(theme, "warning", "syntaxNumber", ` · ${idle}s idle`) : "";
+			const details = visibleWidth(title + counts + warning) <= width ? counts : ` · ${chars}c`;
+			return [truncateToWidth(title + fg(theme, "muted", "dim", details) + warning, width)];
+		},
+	};
 }
 
 function formatDurationMs(ms: number | undefined): string {
@@ -1820,8 +1862,10 @@ class CodemodeCallsComponent implements Component {
  */
 export function createCodemodeToolRendererResolver(
 	getHighlighter: () => Highlighter,
-): ToolRendererResolver {
-	return (toolName: string, next: () => ToolRenderers | undefined): ToolRenderers | undefined => {
+): ToolRendererResolver & { clearRefreshes(): void } {
+	// A replacement runtime may already have scheduled refreshes when the old one shuts down.
+	const pendingRefreshes = new Set<NodeJS.Timeout>();
+	const resolve: ToolRendererResolver = (toolName, next) => {
 		const base = next();
 		if (toolName !== "codemode" || !base) {
 			return base;
@@ -1840,6 +1884,23 @@ export function createCodemodeToolRendererResolver(
 							const rec = args && typeof args === "object" ? (args as { code?: unknown }) : undefined;
 							const code = typeof rec?.code === "string" ? rec.code : null;
 							const renderState = getCodemodeState(context);
+							const previous = renderState?.writing;
+							if (previous?.timer) {
+								clearTimeout(previous.timer);
+								pendingRefreshes.delete(previous.timer);
+							}
+							if (renderState) renderState.writing = undefined;
+							if (renderState && context.argsComplete === false && context.isPartial && !context.executionStarted && !context.isError) {
+								const source = code ?? "";
+								const updatedAt = previous?.code === source ? previous.updatedAt : Date.now();
+								renderState.writing = { code: source, updatedAt };
+								if (!context.expanded) {
+									const row = writingHeader(renderState.writing, theme as ThemeLike, context.invalidate, pendingRefreshes);
+									container.children.splice(0, container.children.length, row);
+									comp.invalidate();
+									return comp;
+								}
+							}
 							let extractedCalls: ExtractedCodeCall[] = [];
 							if (code !== null) {
 								if (renderState && renderState.code === code && renderState.extractedCalls) {
@@ -2034,4 +2095,10 @@ export function createCodemodeToolRendererResolver(
 				: undefined,
 		};
 	};
+	return Object.assign(resolve, {
+		clearRefreshes() {
+			for (const timer of pendingRefreshes) clearTimeout(timer);
+			pendingRefreshes.clear();
+		},
+	});
 }

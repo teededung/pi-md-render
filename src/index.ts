@@ -120,7 +120,8 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 	}
 
 	pi.registerToolRenderer?.(createShellToolRendererResolver(currentHighlighter));
-	pi.registerToolRenderer?.(createCodemodeToolRendererResolver(currentHighlighter));
+	const codemode = createCodemodeToolRendererResolver(currentHighlighter);
+	pi.registerToolRenderer?.(codemode);
 	pi.registerToolRenderer?.(createDiffToolRendererResolver());
 
 	/**
@@ -261,6 +262,7 @@ export default function piBetterRender(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", (event) => {
+		codemode.clearRefreshes();
 		const isReload = (event as { reason?: unknown } | undefined)?.reason === "reload";
 		releasePatch?.();
 		releasePatch = undefined;
